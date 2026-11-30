@@ -271,7 +271,7 @@ func TestACanceledRequestDoesNotFailTheSharedCall(t *testing.T) {
 	if err := <-secondDone; err != nil {
 		t.Fatalf("the second reader failed because the first request was canceled: %v", err)
 	}
-	<-firstDone
+	<-firstDone //nolint:errcheck // Only the second reader's result matters here.
 }
 
 func TestReadsAreServedFromTheCacheWithoutTheRepository(t *testing.T) {
