@@ -14,7 +14,7 @@ Run the commands from the repository root so `file://migrations` resolves. Docke
 SCRATCH=$(mktemp -d)
 
 # 1. Throwaway database on localhost only, then an empty database for the run
-docker run --rm -d --name starter-kit-smoke -e POSTGRES_PASSWORD=test -p 127.0.0.1:55439:5432 postgres:latest
+docker run --rm -d --name starter-kit-smoke -e POSTGRES_PASSWORD=test -p 127.0.0.1:55439:5432 postgres:19-alpine
 # wait until it accepts connections (the image restarts once while initialising), then:
 docker exec starter-kit-smoke psql -U postgres -c 'CREATE DATABASE smoke'
 
