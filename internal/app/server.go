@@ -65,7 +65,7 @@ func (a *App) Serve(ctx context.Context) error {
 			err = fmt.Errorf("shutdown: %w", err)
 		}
 	}
-	<-serveErr
+	<-serveErr //nolint:errcheck // Wait for Serve to exit after Shutdown or Close.
 
 	if closeErr := a.closeBy(deadline); closeErr != nil {
 		err = errors.Join(err, closeErr)
