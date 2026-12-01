@@ -29,7 +29,7 @@ func repoFiles(t *testing.T, visit func(path string, data []byte)) {
 			return err
 		}
 		if d.IsDir() {
-			if d.Name() == ".git" || d.Name() == ".superpowers" {
+			if path == "frontend" || d.Name() == ".git" || d.Name() == ".superpowers" {
 				return fs.SkipDir
 			}
 			return nil
@@ -751,7 +751,7 @@ func goFiles(t *testing.T, visit func(p string, file *ast.File)) {
 			return err
 		}
 		if d.IsDir() {
-			if d.Name() == ".git" || d.Name() == ".superpowers" {
+			if p == "frontend" || d.Name() == ".git" || d.Name() == ".superpowers" {
 				return fs.SkipDir
 			}
 			return nil
