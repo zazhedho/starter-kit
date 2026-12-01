@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-var migrationName = regexp.MustCompile(`^(\d{14})_[a-z0-9]+_[a-z0-9_]+\.(up|down)\.sql$`)
+var migrationName = regexp.MustCompile(`^(\d{14})_([a-z0-9]+)_[a-z0-9_]+\.(up|down)\.sql$`)
 
 func migrationProblems(names []string) []string {
 	var problems []string
@@ -24,7 +24,7 @@ func migrationProblems(names []string) []string {
 		if direction[stem] == nil {
 			direction[stem] = map[string]bool{}
 		}
-		direction[stem][m[2]] = true
+		direction[stem][m[3]] = true
 		if owner, ok := versionOwner[m[1]]; ok && owner != stem {
 			problems = append(problems, n+": version "+m[1]+" is already used by "+owner)
 		}

@@ -14,7 +14,16 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unicode"
+	"unicode/utf8"
 )
+
+func TestRouterRootFilesDetectsViolations(t *testing.T) {
+	files := []string{"health.go", "middleware.go", "modules.go", "router.go", "routes_test.go", "README.md"}
+	assertModuleProblems(t, routerRootProblems(files), "")
+	assertModuleProblems(t, routerRootProblems(append(slices.Clone(files), "zz_extra.go")), "zz_extra.go")
+	assertModuleProblems(t, routerRootProblems(files[1:]), "health.go")
+}
 
 func TestModulesListDetectsViolations(t *testing.T) {
 	for _, c := range []struct {
@@ -74,9 +83,27 @@ func TestDomainModuleDetectsViolations(t *testing.T) {
 
 func TestTestPresenceDetectsViolations(t *testing.T) {
 	const dir = "internal/services/projects"
-	assertModuleProblems(t, testPresenceProblems(dir, []string{"service.go", "ports.go"}), "_test.go")
-	assertModuleProblems(t, testPresenceProblems(dir, []string{"service.go", "main_test.go"}), "_test.go")
-	assertModuleProblems(t, testPresenceProblems(dir, []string{"service.go", "ports.go", "service_test.go"}), "")
+	const testPackage = "package x\nimport \"testing\"\n"
+	const realTest = testPackage + `func TestService(t *testing.T) { t.Log("ran") }`
+	for _, c := range []struct {
+		name string
+		file string
+		src  string
+		want string
+	}{
+		{"non-test file", "service.go", realTest, "_test.go"},
+		{"main test file", "main_test.go", realTest, "_test.go"},
+		{"package only", "service_test.go", "package x", "_test.go"},
+		{"empty body", "service_test.go", testPackage + `func TestService(t *testing.T) {}`, "_test.go"},
+		{"method", "service_test.go", testPackage + `func (s Service) TestService(t *testing.T) { t.Log("ran") }`, "_test.go"},
+		{"wrong parameter", "service_test.go", testPackage + `func TestService(t *testing.B) { t.Log("ran") }`, "_test.go"},
+		{"lowercase after prefix", "service_test.go", testPackage + `func Testservice(t *testing.T) { t.Log("ran") }`, "_test.go"},
+		{"real test", "service_test.go", realTest, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			assertModuleProblems(t, testPresenceProblems(dir, map[string][]byte{c.file: []byte(c.src)}), c.want)
+		})
+	}
 }
 
 func TestMigrationDetectsViolations(t *testing.T) {
@@ -84,6 +111,9 @@ func TestMigrationDetectsViolations(t *testing.T) {
 	assertModuleProblems(t, moduleMigrationProblems("projects", true, otherMigrations), "_projects_")
 	assertModuleProblems(t, moduleMigrationProblems("projects", false, otherMigrations), "")
 	assertModuleProblems(t, moduleMigrationProblems("projects", true, []string{"20260101000000_projects_create_table.up.sql"}), "")
+	assertModuleProblems(t, moduleMigrationProblems("media", true, []string{"20260101000000_location_media_link.up.sql"}), "_media_")
+	assertModuleProblems(t, moduleMigrationProblems("media", true, []string{"20260101000000_media_create_table.down.sql"}), "_media_")
+	assertModuleProblems(t, moduleMigrationProblems("media", true, []string{"20260101_media_create_table.up.sql"}), "_media_")
 }
 
 func assertModuleProblems(t *testing.T, got []string, want string) {
@@ -101,6 +131,23 @@ func assertModuleProblems(t *testing.T, got []string, want string) {
 
 func moduleProblem(location, rule string) string {
 	return location + ": " + rule + ". See docs/adding-a-module.md"
+}
+
+func routerRootProblems(names []string) []string {
+	const dir = "internal/router"
+	required := []string{"health.go", "middleware.go", "modules.go", "router.go"}
+	var problems []string
+	for _, name := range names {
+		if strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go") && !slices.Contains(required, name) {
+			problems = append(problems, moduleProblem(path.Join(dir, name), "keep module code in its own router package"))
+		}
+	}
+	for _, name := range required {
+		if !slices.Contains(names, name) {
+			problems = append(problems, moduleProblem(dir, "router root requires "+name))
+		}
+	}
+	return problems
 }
 
 func modulesListProblems(src []byte) []string {
@@ -209,19 +256,84 @@ func domainModuleProblems(dir string, names []string) []string {
 	return problems
 }
 
-func testPresenceProblems(dir string, names []string) []string {
-	if slices.ContainsFunc(names, func(name string) bool { return strings.HasSuffix(name, "_test.go") && name != "main_test.go" }) {
-		return nil
+func testPresenceProblems(dir string, files map[string][]byte) []string {
+	for name, src := range files {
+		if isModuleTestFile(name) && hasNonemptyTest(name, src) {
+			return nil
+		}
 	}
-	return []string{moduleProblem(dir, "module requires at least one _test.go file besides main_test.go")}
+	return []string{moduleProblem(dir, "declare a non-empty func TestXxx(t *testing.T) in a _test.go file besides main_test.go")}
+}
+
+func isModuleTestFile(name string) bool {
+	return strings.HasSuffix(name, "_test.go") && name != "main_test.go"
+}
+
+func hasNonemptyTest(name string, src []byte) bool {
+	file, err := parser.ParseFile(token.NewFileSet(), name, src, 0)
+	if err != nil {
+		return false
+	}
+	parameterType := testingParameterType(file)
+	if parameterType == "" {
+		return false
+	}
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Recv != nil || fn.Body == nil || len(fn.Body.List) == 0 {
+			continue
+		}
+		suffix, found := strings.CutPrefix(fn.Name.Name, "Test")
+		first, _ := utf8.DecodeRuneInString(suffix)
+		if !found || suffix == "" || unicode.IsLower(first) {
+			continue
+		}
+		params := fn.Type.Params
+		if fn.Type.TypeParams.NumFields() == 0 && fn.Type.Results.NumFields() == 0 && params.NumFields() == 1 &&
+			types.ExprString(ast.Unparen(params.List[0].Type)) == parameterType {
+			return true
+		}
+	}
+	return false
+}
+
+func testingParameterType(file *ast.File) string {
+	for _, spec := range file.Imports {
+		importPath, _ := strconv.Unquote(spec.Path.Value)
+		if importPath != "testing" {
+			continue
+		}
+		if spec.Name == nil {
+			return "*testing.T"
+		}
+		switch spec.Name.Name {
+		case ".":
+			return "*T"
+		case "_":
+			continue
+		default:
+			return "*" + spec.Name.Name + ".T"
+		}
+	}
+	return ""
 }
 
 func moduleMigrationProblems(module string, hasRepository bool, migrationNames []string) []string {
-	part := "_" + module + "_"
-	if !hasRepository || slices.ContainsFunc(migrationNames, func(name string) bool { return strings.Contains(name, part) }) {
+	if !hasRepository {
 		return nil
 	}
-	return []string{moduleProblem("internal/router/"+module, "module with a repository requires a migration containing "+part)}
+	for _, name := range migrationNames {
+		match := migrationName.FindStringSubmatch(name)
+		if match != nil && match[2] == module && match[3] == "up" {
+			return nil
+		}
+	}
+	return []string{moduleProblem("internal/router/"+module, "module with a repository requires <14-digit UTC timestamp>_"+module+"_<change>.up.sql")}
+}
+
+func TestRouterRootHasOnlyRequiredFiles(t *testing.T) {
+	repo := os.DirFS("../..")
+	reportModuleProblems(t, routerRootProblems(moduleFileNames(t, repo, "internal/router")))
 }
 
 func TestModulesListIsStatic(t *testing.T) {
@@ -255,7 +367,13 @@ func TestServicesAndHandlersHaveTests(t *testing.T) {
 	repo := os.DirFS("../..")
 	for _, tree := range []string{"internal/services", "internal/handlers/http"} {
 		for _, dir := range moduleDirs(t, repo, tree) {
-			reportModuleProblems(t, testPresenceProblems(dir, moduleFileNames(t, repo, dir)))
+			files := map[string][]byte{}
+			for _, name := range moduleFileNames(t, repo, dir) {
+				if isModuleTestFile(name) {
+					files[name] = readModuleSource(t, repo, path.Join(dir, name))
+				}
+			}
+			reportModuleProblems(t, testPresenceProblems(dir, files))
 		}
 	}
 }

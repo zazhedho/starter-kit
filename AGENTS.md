@@ -20,10 +20,6 @@ Go service TEMPLATE (gin + GORM/Postgres) that every new project copies. It is b
   - Keep each one to 1–2 lines.
   - Do not write doc comments that restate the declaration, narrative comments or section dividers. Prefer clearer names or a small function.
 - **README.** It must stand alone: no history, no "upgrading from" sections, no "see another project's README". Migration notes go in the GitHub Release.
-- **Process.**
-  - Use TDD for behaviour changes: write the failing test first.
-  - Run an independent review, with a security review when auth, input or infrastructure is touched, before merging.
-  - Batch changes so each repo gets one release, not a string of small ones.
 
 ## Template rules
 - **Layout and rules:** see the README and `docs/adding-a-module.md`. The worked example there must match the reference modules (`location`, `media`) and must compile.
@@ -32,7 +28,7 @@ Go service TEMPLATE (gin + GORM/Postgres) that every new project copies. It is b
   - `internal/router/modules.go` lists the mounted modules.
   - Domain packages use `entity.go` and `errors.go`.
   - Handlers map errors through one `<module>ErrorResponse` and a `fail` helper over `internal/handlers/http/shared`, logging 4xx at WARN and 5xx at ERROR.
-- **Architecture guards** live in `internal/architecture`: imports, aliases, package names, constructors, fatal calls, panic, comment length (at most 2 lines) and restating comments.
+- **Architecture guards** in `internal/architecture` check imports, aliases, package names, constructors, fatal calls, panic, comment length (at most 2 lines), restating comments, and the structural rules under [Hard rules for agents](#hard-rules-for-agents).
 - **Ownership.** Acting on one's own data needs no permission. Acting on others' data needs `<resource>:<action>_any`, checked with `Auth()` + `LoadPermissions()` + `ScopeFrom(ctx).Has(...)`. A forbidden row answers 404.
 - **Migrations.**
   - Names follow `migrations/<UTC YYYYMMDDHHMMSS>_<module>_<change>.{up,down}.sql`. While unreleased, change the existing files instead of adding new ones.
@@ -53,14 +49,16 @@ Go service TEMPLATE (gin + GORM/Postgres) that every new project copies. It is b
 
 ## Hard rules for agents
 
-- NEVER edit template-owned files to fit a module. Change only the module's own files and the shared edit points in [docs/adding-a-module.md](docs/adding-a-module.md).
+- NEVER edit template-owned files to fit a module. Every file outside the module's own folders and the numbered shared edit points in [docs/adding-a-module.md](docs/adding-a-module.md) is template-owned.
+- NEVER add files to the `internal/router` root package.
 - NEVER edit, skip, or weaken these files to make code pass.
   - `internal/architecture/`, including `internal/architecture/router_test.go` and `internal/architecture/modules_test.go`
-  - `internal/router/{router.go,router_test.go,routes_test.go}`, `internal/router/module/`, `.golangci.yml`, `.github/workflows/*`, `.sonarcloud.properties`, and `AGENTS.md`
+  - `internal/router/{router.go,router_test.go,routes_test.go}`, `internal/router/module/`, `internal/testutil/routertest/`, `.golangci.yml`, `.github/workflows/*`, `.sonarcloud.properties`, and `AGENTS.md`
 - MUST stop and ask the owner when a rule blocks the work. NEVER work around a rule.
 - MUST follow [docs/adding-a-module.md](docs/adding-a-module.md) step by step. Use media as the reference.
 - NEVER share wiring or services between modules. Follow [Depending on another module's data](docs/adding-a-module.md#depending-on-another-modules-data).
 - MUST satisfy these architecture guards.
+  - `TestRouterRootHasOnlyRequiredFiles`
   - `TestRouterRootDoesNotImportRepositories`
   - `TestModulesListIsStatic`
   - `TestRouterModulesHaveTheStandardShape`
@@ -77,10 +75,13 @@ Go service TEMPLATE (gin + GORM/Postgres) that every new project copies. It is b
 - MUST run the required checks and inspect their output before claiming completion.
 - MUST get an independent review before merging.
 - MUST get a security review when a change touches authentication, permissions, input handling, secrets, or infrastructure.
+- Batch changes so each repo gets one release.
 
 ## Definition of done
 
 - MUST pass the full gate above. Paste its output in the handoff.
 - MUST keep `docs/modules/<m>.md` and the Postman collection in sync with the module. Run `jq empty docs/postman/starter-kit.postman_collection.json`.
-- MUST add tests for each layer the module implements.
+- MUST add service tests with fakes, handler tests, and `internal/router/<m>/routes_test.go`.
+- MUST add repository integration tests using `pgtest` when the module has a repository. These run when `STARTER_KIT_TEST_DATABASE_URL` is set.
+- MUST add domain tests when the domain has logic.
 - NEVER add code to a `shared` package until a second module needs it.

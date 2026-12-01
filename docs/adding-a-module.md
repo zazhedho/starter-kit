@@ -33,21 +33,23 @@ The few shared files:
 | 3 (only with settings) | `internal/config/config.go`, `load.go`, `validate.go` | one field in `Config` and its section in the `Config.String` format, one line in `FromEnv`, one call in `Validate` |
 | 4 (only with env variables) | `.env.example` | its own `# --- <m> ---` block |
 | 5 | `docs/postman/starter-kit.postman_collection.json` | requests that match the module's documented routes |
+| 6 (once a second module needs a helper) | the layer's `shared/` package | extract only the common helper |
 
-Apart from the composition-root edit under "Extension points" below (needed only for a new shared
-client), no edit to the README, the route-table test, the architecture guard, lint, CI, the Makefile or the
-Dockerfile. `TestRouteTable` in `internal/router` derives its expectation from `modules.go`, so the new
-module is covered the moment it is listed. `TestEveryRouterDirectoryIsMounted` fails if `internal/router/<m>`
-exists but is not in `modules`, and the entry's `Name` must equal the directory name.
+Follow the numbered shared edit points when adding a module. Ask the owner about any new infrastructure
+client as described under "Extension points" below. `TestRouteTable` in `internal/router` derives its
+expectation from `modules.go`, so the new module is covered the moment it is listed.
+`TestEveryRouterDirectoryIsMounted` fails if `internal/router/<m>` exists but is not in `modules`, and the
+entry's `Name` must equal the directory name.
 
 The architecture tests also enforce these checks.
 
+- `TestRouterRootHasOnlyRequiredFiles` requires exactly `health.go`, `middleware.go`, `modules.go` and `router.go` among non-test Go files in `internal/router` itself.
 - `TestRouterRootDoesNotImportRepositories` forbids repository imports in the root `internal/router` package. Build repositories in each module's `wire.go`.
 - `TestModulesListIsStatic` requires `var modules = []module.Entry{...}` with each entry naming its own `router<m>.Register` directly.
 - `TestRouterModulesHaveTheStandardShape` requires `wire.go`, `register.go` with `func Register(gin.IRouter, module.Deps) error`, and `routes_test.go` in each router module. It skips `module` and `shared`.
 - `TestDomainModulesHaveEntityAndErrors` requires `entity.go` and `errors.go` in each domain module.
-- `TestServicesAndHandlersHaveTests` requires at least one `_test.go` other than `main_test.go` in each service and HTTP handler module.
-- `TestModulesWithARepositoryHaveAMigration` requires a migration name containing `_<m>_` for each router module with a repository.
+- `TestServicesAndHandlersHaveTests` requires a top-level `func TestXxx(t *testing.T)` with a non-empty body in a `_test.go` file other than `main_test.go` in each service and HTTP handler module.
+- `TestModulesWithARepositoryHaveAMigration` requires a `<14-digit UTC timestamp>_<m>_<change>.up.sql` file for each router module with a repository.
 
 ### Shared helpers: the reserved `shared` directory
 
@@ -80,23 +82,11 @@ type ChildFinder interface {
 }
 ```
 
-Keep the lookup in the consumer's own repository. When a second module needs the same membership query,
-put the SQL predicate in `internal/repositories/shared/access.go`. Keep the shared package free of business module imports.
-
-```go
-package shared
-
-const ChildMembership = `EXISTS (
-	SELECT 1 FROM children
-	JOIN family_members ON family_members.family_id = children.family_id
-	WHERE children.id = ? AND family_members.user_id = ?
-)`
-```
-
 Implement `FindChild` as a read-only query on `children` in `internal/repositories/measurement/repository.go`.
-Use the authenticated user ID and bind both IDs as SQL parameters. Return the consumer's
-`domainmeasurement.ErrNotFound` for a missing child or a child outside the caller's family.
-Define that error in the consumer's `errors.go`.
+This example assumes the repository holds a `db *gorm.DB` field like `location` does.
+The `media` repository embeds `gokit.Repository`. Use the authenticated user ID and bind both IDs as SQL
+parameters. Return the consumer's `domainmeasurement.ErrNotFound` for a missing child or a child outside
+the caller's family. Define that error in the consumer's `errors.go`.
 
 ```go
 package measurement
@@ -109,13 +99,21 @@ import (
 
 	domainchild "starter-kit/internal/domain/child"
 	domainmeasurement "starter-kit/internal/domain/measurement"
-	repositoryshared "starter-kit/internal/repositories/shared"
 )
+
+type Repository struct {
+	db *gorm.DB
+}
 
 func (r *Repository) FindChild(ctx context.Context, userID, childID string) (domainchild.Child, error) {
 	var child domainchild.Child
 	err := r.db.WithContext(ctx).
-		Where("children.id = ? AND "+repositoryshared.ChildMembership, childID, childID, userID).
+		Where("children.id = ?", childID).
+		Where(`EXISTS (
+			SELECT 1 FROM children
+			JOIN family_members ON family_members.family_id = children.family_id
+			WHERE children.id = ? AND family_members.user_id = ?
+		)`, childID, userID).
 		Take(&child).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return domainchild.Child{}, domainmeasurement.ErrNotFound
@@ -123,6 +121,22 @@ func (r *Repository) FindChild(ctx context.Context, userID, childID string) (dom
 	return child, err
 }
 ```
+
+Once a second module needs it, extract the membership predicate to `internal/repositories/shared/access.go`.
+Keep the shared package free of business module imports.
+
+```go
+package shared
+
+const ChildMembership = `EXISTS (
+	SELECT 1 FROM children
+	JOIN family_members ON family_members.family_id = children.family_id
+	WHERE children.id = ? AND family_members.user_id = ?
+)`
+```
+
+In each consumer, import `starter-kit/internal/repositories/shared` as `repositoryshared` and replace
+the membership `Where` call with `Where(repositoryshared.ChildMembership, childID, userID)`.
 
 In the consumer's `wire.go`, pass its repository to both the `Repository` and `ChildFinder` parameters
 of `NewService`. Pass the service to the consumer's handler as usual.
@@ -151,12 +165,11 @@ permission.
 
 ### Extension points: the composition root
 
-A module that needs a new shared infrastructure client (a mailer, a queue, a search client) makes one
-expected edit outside its own folders: add a field to `module.Deps` (`internal/router/module/module.go`),
-open and close the client in `internal/app`, and set the field in `App.ModuleDeps()`. `internal/app` is the
-composition root, the only place that opens connections. Note that storage is opened only when media is
-enabled (the `if cfg.Media.Enabled` block of `newApp` in `internal/app/app.go`): another module that uses `d.Storage`
-must widen that condition, or `Storage` is nil for it.
+Ask the owner to extend the composition root when a module needs a new shared infrastructure client
+such as a mailer, queue, or search client. The owner adds a field to `module.Deps` (`internal/router/module/module.go`),
+opens and closes the client in `internal/app`, and sets the field in `App.ModuleDeps()`. `internal/app` is the
+only place that opens connections. Storage is currently opened in the `if cfg.Media.Enabled` block of `newApp`
+in `internal/app/app.go`. Ask the owner to widen that condition when another module uses `d.Storage`.
 
 Order of work: migration, domain, dto, service (with a fake-based test), repository, handler,
 `router/<m>` (wire, register, route test), the `modules.go` line, config if needed, then
@@ -392,8 +405,9 @@ func TestCreateRejectsABlankName(t *testing.T) {
 
 ### 5. Repository
 
-The adapter satisfies the service's `Repository` port by method set and returns a concrete `*Repository`;
-nothing declares an interface for it here. Test it with sqlmock like
+The adapter satisfies the service's `Repository` port by method set and returns a concrete `*Repository`.
+Add integration tests using `pgtest` as in `internal/repositories/location/repository_integration_test.go`.
+They run when `STARTER_KIT_TEST_DATABASE_URL` is set. For SQL unit tests, see
 `internal/repositories/media/repository_test.go`.
 
 `internal/repositories/projects/repository.go`:
