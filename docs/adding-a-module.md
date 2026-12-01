@@ -16,13 +16,13 @@ Inside the module's own folders (new files, no conflicts):
 |---|---|
 | `internal/domain/<m>/` | `entity.go` (entities) and `errors.go` (domain errors) |
 | `internal/dto/<m>/` | request shapes the handler and service share (only when they share something) |
-| `internal/services/<m>/` | business rules; `ports.go` declares the `Repository` (and `Cache`, `Storage`) interfaces it needs |
+| `internal/services/<m>/` | business rules and tests; `ports.go` declares the `Repository` (and `Cache`, `Storage`) interfaces it needs |
 | `internal/repositories/<m>/` | GORM adapter that satisfies the service's `Repository` by method set |
-| `internal/handlers/http/<m>/` | gin handlers; `ports.go` declares the `Service` interface they call |
+| `internal/handlers/http/<m>/` | gin handlers and tests; `ports.go` declares the `Service` interface they call |
 | `internal/router/<m>/` | `wire.go` (builds repository, service, handler; side effects; lifecycle hooks), `register.go` (routes only), `routes_test.go` (pins the routes) |
 | `internal/infrastructure/cache/<m>/` | optional: Redis implementation of the service's `Cache` port |
 | `internal/config/<m>.go`, `<m>_test.go` | optional: the module's settings, their parsing and validation |
-| `docs/modules/<m>.md` | optional: routes, permissions, env variables, operational notes |
+| `docs/modules/<m>.md` | routes, permissions, env variables, operational notes |
 
 The few shared files:
 
@@ -32,12 +32,22 @@ The few shared files:
 | 2 | `internal/router/modules.go` | one import line and one entry in `modules`, alphabetical |
 | 3 (only with settings) | `internal/config/config.go`, `load.go`, `validate.go` | one field in `Config` and its section in the `Config.String` format, one line in `FromEnv`, one call in `Validate` |
 | 4 (only with env variables) | `.env.example` | its own `# --- <m> ---` block |
+| 5 | `docs/postman/starter-kit.postman_collection.json` | requests that match the module's documented routes |
 
 Apart from the composition-root edit under "Extension points" below (needed only for a new shared
 client), no edit to the README, the route-table test, the architecture guard, lint, CI, the Makefile or the
 Dockerfile. `TestRouteTable` in `internal/router` derives its expectation from `modules.go`, so the new
 module is covered the moment it is listed. `TestEveryRouterDirectoryIsMounted` fails if `internal/router/<m>`
 exists but is not in `modules`, and the entry's `Name` must equal the directory name.
+
+The architecture tests also enforce these checks.
+
+- `TestRouterRootDoesNotImportRepositories` forbids repository imports in the root `internal/router` package. Build repositories in each module's `wire.go`.
+- `TestModulesListIsStatic` requires `var modules = []module.Entry{...}` with each entry naming its own `router<m>.Register` directly.
+- `TestRouterModulesHaveTheStandardShape` requires `wire.go`, `register.go` with `func Register(gin.IRouter, module.Deps) error`, and `routes_test.go` in each router module. It skips `module` and `shared`.
+- `TestDomainModulesHaveEntityAndErrors` requires `entity.go` and `errors.go` in each domain module.
+- `TestServicesAndHandlersHaveTests` requires at least one `_test.go` other than `main_test.go` in each service and HTTP handler module.
+- `TestModulesWithARepositoryHaveAMigration` requires a migration name containing `_<m>_` for each router module with a repository.
 
 ### Shared helpers: the reserved `shared` directory
 
@@ -50,6 +60,80 @@ Use it only when a second module needs the code; until then keep it in the modul
 - the layer rules of its tree still apply (`dto/shared` is standard library plus domain only);
 - the import alias is the prefix plus `shared` (`dtoshared`, `httpshared`);
 - a business module must not be named `shared`, and `internal/router/shared` is never mounted.
+
+### Depending on another module's data
+
+In a project built from this template, `measurement` might need a child's birth date and proof that the
+caller belongs to the child's family. Declare the lookup port in the consumer's `internal/services/measurement/ports.go`.
+
+```go
+package measurement
+
+import (
+	"context"
+
+	domainchild "starter-kit/internal/domain/child"
+)
+
+type ChildFinder interface {
+	FindChild(ctx context.Context, userID, childID string) (domainchild.Child, error)
+}
+```
+
+Keep the lookup in the consumer's own repository. When a second module needs the same membership query,
+put the SQL predicate in `internal/repositories/shared/access.go`. Keep the shared package free of business module imports.
+
+```go
+package shared
+
+const ChildMembership = `EXISTS (
+	SELECT 1 FROM children
+	JOIN family_members ON family_members.family_id = children.family_id
+	WHERE children.id = ? AND family_members.user_id = ?
+)`
+```
+
+Implement `FindChild` as a read-only query on `children` in `internal/repositories/measurement/repository.go`.
+Use the authenticated user ID and bind both IDs as SQL parameters. Return the consumer's
+`domainmeasurement.ErrNotFound` for a missing child or a child outside the caller's family.
+Define that error in the consumer's `errors.go`.
+
+```go
+package measurement
+
+import (
+	"context"
+	"errors"
+
+	"gorm.io/gorm"
+
+	domainchild "starter-kit/internal/domain/child"
+	domainmeasurement "starter-kit/internal/domain/measurement"
+	repositoryshared "starter-kit/internal/repositories/shared"
+)
+
+func (r *Repository) FindChild(ctx context.Context, userID, childID string) (domainchild.Child, error) {
+	var child domainchild.Child
+	err := r.db.WithContext(ctx).
+		Where("children.id = ? AND "+repositoryshared.ChildMembership, childID, childID, userID).
+		Take(&child).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return domainchild.Child{}, domainmeasurement.ErrNotFound
+	}
+	return child, err
+}
+```
+
+In the consumer's `wire.go`, pass its repository to both the `Repository` and `ChildFinder` parameters
+of `NewService`. Pass the service to the consumer's handler as usual.
+
+```go
+repo := repositorymeasurement.NewRepository(d.DB)
+svc := servicemeasurement.NewService(repo, repo)
+```
+
+Use `Register: routermeasurement.Register` in `modules.go`. Never use a bound registrar such as
+`Register: routermeasurement.Bind(otherService)`. Keep `Register` independent of other modules' wiring and services.
 
 ### Ownership and the `_any` permissions
 
@@ -800,6 +884,5 @@ role is granted `projects:list`. `POST /api/projects` with `{"name":"First proje
 user with `projects:create`, and `GET /api/projects?search=first` lists the project. The audit trail gets a
 `projects` / `create` entry.
 
-When the module is done, add `docs/modules/projects.md` (see [`docs/modules/`](modules/)) and, if you keep
-the Postman collection, a `Projects` folder in
+Add `docs/modules/projects.md` (see [`docs/modules/`](modules/)) and matching requests in a `Projects` folder in
 [`docs/postman/starter-kit.postman_collection.json`](postman/starter-kit.postman_collection.json).
