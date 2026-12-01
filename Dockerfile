@@ -1,17 +1,23 @@
-# Stage 1: Build the Go application
-FROM golang:1.27-alpine AS builder
+# syntax=docker/dockerfile:1
+
+# Stage 1: build on the runner's native platform and cross-compile for the target (no QEMU).
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS builder
+
+ARG TARGETOS
+ARG TARGETARCH
 
 WORKDIR /app
 
 # Copy go.mod and go.sum to download dependencies first
 COPY go.mod go.sum ./
-RUN go mod download
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
 
 # Copy the rest of the source code
 COPY . .
 
 # Build the application
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o main ./cmd/api
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -o main ./cmd/api
 
 # Stage 2: Create the final image
 FROM alpine:3.24
