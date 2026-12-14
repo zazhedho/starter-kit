@@ -4,6 +4,8 @@ A Go service template to start a project from. It gives you:
 
 - Gin HTTP router and PostgreSQL through GORM
 - JWT authentication and permission-first RBAC, provided by [`authkit`](https://github.com/zazhedho/authkit)
+- Email verification, OIDC login and optional TOTP MFA with backup codes
+- Configurable password policy with composition, personal-info, sequence and breach checks
 - runtime application configuration stored in the database (`app_configs`)
 - optional Redis for sessions, rate limiting and caches
 - one explicit startup and shutdown flow (`cmd/api` -> `internal/app`)
@@ -52,9 +54,65 @@ grants with authkit's `module-seed` (see [Adding a module](docs/adding-a-module.
 ### Runtime configuration
 
 Values in `app_configs` change without a restart: external URLs, feature toggles, integration settings.
-The built-in auth flags are `auth.public_registration_enabled`, `auth.register_otp_enabled` and
-`auth.password_reset_email_enabled`, seeded by authkit's migrations. A key that is missing or has
+The built-in auth flags are `auth.public_registration_enabled`, `auth.register_otp_enabled`,
+`auth.password_reset_email_enabled` and `auth.email_verification_enabled`. The first three are seeded by authkit's
+migrations; email verification has no row and stays off until you add one. A key that is missing or has
 `is_active = false` falls back to the value in code; an active row overrides it through its `value`.
+
+### Sign-in options and MFA
+
+Email verification uses the `auth.email_verification_enabled` app-config flag, off by default. Set
+`CONFIG_EMAIL_VERIFICATION` to rename the key. `POST /api/user/verify-email/send` sends a code by default; verify
+it at `POST /api/user/verify-email`. `VERIFICATION_METHOD=link` sends a link built from `VERIFICATION_URL`. Both
+modes need Redis and SMTP, and verification credentials work once. The send route gives the same response for
+registered and unknown addresses. Set `REQUIRE_VERIFIED_EMAIL=true` to require verified addresses for password
+login while the flag is enabled.
+
+OIDC providers are allow-listed in `OIDC_PROVIDERS`, a JSON array. For example:
+
+```json
+[{"name":"work-id","issuer":"https://id.example.test","client_ids":["client-id"],"link_by_email":false}]
+```
+
+Send a fresh client-generated `nonce` with each `id_token` to `POST /api/user/oidc/:provider/login`; the Google
+alias at `POST /api/user/google/login` requires the same body. New OIDC users follow the public-registration flag.
+Redis makes ID tokens single-use and fails login closed on Redis errors; without Redis, OIDC has no replay
+protection. `link_by_email` defaults to true; set it to false unless the provider's verified email reliably proves
+ownership.
+
+MFA is off by default. Set `MFA_ENABLED=true` to enable TOTP and backup codes. MFA needs Redis and SMTP, plus
+distinct standard-base64 keys that each decode to 32 bytes. Set `MFA_CURRENT_KEY_ID` to the active key ID and
+retain old keys while stored MFA secrets still use them. Generate keys with `openssl rand -base64 32`; keep them
+in a secret manager. Enrolled users get `403 mfa_required` and an `mfa_token` from password or OIDC login, with
+no session or access token. Complete login at `POST /api/user/login/mfa` with a TOTP or backup code. Confirmation
+at `POST /api/user/mfa/totp/confirm` returns backup codes once after setup at `/api/user/mfa/totp/setup`. With MFA
+enabled, enrolled callers need fresh AAL 2 proof for password or profile changes, account deletion, and user
+administration create/update/delete/impersonation routes.
+
+Passwords default to 8–64 characters (bcrypt caps input at 72 bytes), composition checks, personal-info and sequence
+checks, at most two repeated digits, and a breach check. The breach check sends only the first five SHA-1 hex
+characters to HIBP; network errors allow the password unless `PASSWORD_BREACH_FAIL_CLOSED=true`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MFA_ENABLED` | `false` | Enable TOTP MFA and backup codes; needs Redis and SMTP |
+| `MFA_ISSUER` | `APP_NAME` | Issuer shown in authenticator apps |
+| `MFA_KEYS` | none | Comma-separated `id:base64key` values; each key must decode to 32 bytes |
+| `MFA_CURRENT_KEY_ID` | none | ID of the active MFA encryption key |
+| `OIDC_PROVIDERS` | none | JSON array of allowed providers; `link_by_email` defaults to `true` |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_IDS` | none | Enable the implicit Google OIDC provider; IDs may be comma-separated |
+| `VERIFICATION_METHOD` | `code` | `code` or `link`; link mode also needs `VERIFICATION_URL` |
+| `VERIFICATION_URL` | none | Link destination; `{token}` is replaced or a `token` query parameter is appended |
+| `REQUIRE_VERIFIED_EMAIL` | `false` | Require verified email for password login while verification is enabled |
+| `CONFIG_EMAIL_VERIFICATION` | `auth.email_verification_enabled` | App-config key controlling email verification |
+| `PASSWORD_MIN_LENGTH` | `8` | Minimum password length |
+| `PASSWORD_MAX_LENGTH` | `64` | Maximum password length |
+| `PASSWORD_REQUIRE_COMPOSITION` | `true` | Require password composition |
+| `PASSWORD_DENY_PERSONAL_INFO` | `true` | Reject passwords containing the user's personal information |
+| `PASSWORD_DENY_SEQUENCES` | `true` | Reject common character sequences |
+| `PASSWORD_MAX_REPEATED_DIGITS` | `2` | Maximum repeated digits; `0` disables this rule |
+| `PASSWORD_BREACH_CHECK` | `true` | Check passwords against HIBP |
+| `PASSWORD_BREACH_FAIL_CLOSED` | `false` | Reject passwords if the breach check cannot reach HIBP |
 
 ## Project structure
 
