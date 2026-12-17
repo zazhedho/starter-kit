@@ -20,7 +20,7 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
     CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -o main ./cmd/api
 
 # Stage 2: Create the final image
-FROM alpine:3.24
+FROM alpine:3.25
 
 WORKDIR /app
 
